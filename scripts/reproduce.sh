@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # main（脆弱性のある構成）で4つの層の欠陥が成り立つことを確かめる。
-# 送り先は 127.0.0.1 のこのラボだけ。1件でも期待と違えば終了コード 1 で止まる。
+# 送り先は 127.0.0.1 のこのラボだけ（リダイレクトは追わず、環境変数のプロキシも使わない）。
+# 1件でも期待と違えば終了コード 1 で止まる。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -52,6 +53,14 @@ def fail(msg):
     sys.exit(1)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # 3xx は追わない（Bearer を別の送り先へ渡さない）
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
 def http(method, path, token=None, body=None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(BASE + path, data=data, method=method)
@@ -60,7 +69,7 @@ def http(method, path, token=None, body=None):
     if token:
         req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with OPENER.open(req, timeout=10) as r:
             status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
