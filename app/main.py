@@ -5,11 +5,15 @@ All data is fictional. Run only on 127.0.0.1 and never expose it to the internet
 import hashlib
 import hmac
 import os
+import re
 import secrets
 from contextlib import contextmanager
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
@@ -103,7 +107,11 @@ def permissions_of(conn, principal) -> frozenset:
 
 
 def audit(conn, principal, action, target, outcome, returned_count=None):
-    """層4：監査の記録。パスワード・トークン・登録情報の中身は入れない。"""
+    """層4：監査の記録。パスワード・トークン・登録情報の中身は入れない。
+
+    target には内部の番号と、検証済みの固定の値（role・scope）だけを入れる。
+    メールアドレス・表示名・トークンの名前など、利用者が自由に入れる値は記録しない。
+    """
     if principal is None:
         kind, ref = "anonymous", None
     elif principal["kind"] == "session":
@@ -131,6 +139,40 @@ def require(conn, request: Request, permission: str, action=None, target=None):
             conn.commit()
         raise HTTPException(status_code=403, detail="forbidden")
     return principal
+
+
+# 層4：入力の検証（FastAPI が関数より前に行う）で落ちた要求も、監査の対象の操作なら
+# 認証と権限を先に判定して記録する。未認証は 401、権限なしは 403、権限があって入力が不正なら 422。
+AUDITED_ROUTES = (
+    ("POST", re.compile(r"^/api/auth/register$"), "user.register", None, "user:new"),
+    ("POST", re.compile(r"^/api/admin/users$"), "user.create", "users.manage", "user:new"),
+    ("POST", re.compile(r"^/api/admin/api-tokens$"), "api_token.create", "tokens.manage", "api_token:new"),
+    ("GET", re.compile(r"^/api/members$"), "members.list", "members.read", "members"),
+    ("GET", re.compile(r"^/api/members/[^/]+$"), "members.read", "members.read", "member:invalid"),
+)
+
+
+def audit_rejected_input(request: Request, action, permission, target):
+    with db() as conn:
+        principal = resolve_principal(conn, request) if permission else None
+        if permission and principal is None:
+            audit(conn, None, action, target, "denied_unauthenticated")
+            return 401, "authentication_required"
+        if permission and permission not in permissions_of(conn, principal):
+            audit(conn, principal, action, target, "denied_forbidden")
+            return 403, "forbidden"
+        audit(conn, principal, action, target, "denied_invalid_request")
+        return 422, "invalid_request"
+
+
+@app.exception_handler(RequestValidationError)
+async def on_validation_error(request: Request, exc: RequestValidationError):
+    for method, pattern, action, permission, target in AUDITED_ROUTES:
+        if request.method == method and pattern.match(request.url.path):
+            status, detail = await run_in_threadpool(audit_rejected_input, request, action, permission, target)
+            return JSONResponse(status_code=status, content={"detail": detail})
+    # 入力の値（パスワードなど）を応答に写し返さない
+    return JSONResponse(status_code=422, content={"detail": "invalid_request"})
 
 
 class RegisterIn(BaseModel):
@@ -183,7 +225,7 @@ def register(body: RegisterIn):
             "INSERT INTO creator_profiles (owner_user_id, full_name, email) VALUES (%s, %s, %s)",
             (user_id, body.display_name, body.email),
         )
-        audit(conn, None, "user.register", "user:%s:role:member" % body.email, "allowed")
+        audit(conn, None, "user.register", "user:%d:role:member" % user_id, "allowed")
     return {"user_id": user_id, "email": body.email, "role": "member"}
 
 
@@ -259,27 +301,25 @@ def list_articles(request: Request):
 @app.post("/api/admin/users", status_code=201)
 def admin_create_user(body: AdminUserIn, request: Request):
     """管理者がアカウントを作る。層2の修正：管理者のセッションだけが通る。"""
-    target = "user:%s:role:%s" % (body.email, body.role)
     with db() as conn:
-        principal = require(conn, request, "users.manage", "user.create", target)
+        principal = require(conn, request, "users.manage", "user.create", "user:new:role:%s" % body.role)
         user_id = insert_user(conn, body.email, body.password, body.display_name, body.role, "admin_api")
-        audit(conn, principal, "user.create", target, "allowed")
+        audit(conn, principal, "user.create", "user:%d:role:%s" % (user_id, body.role), "allowed")
     return {"user_id": user_id, "email": body.email, "role": body.role}
 
 
 @app.post("/api/admin/api-tokens", status_code=201)
 def admin_create_token(body: TokenIn, request: Request):
     """外部連携用の API トークンを発行する。値は発行時の応答で1回だけ返す。"""
-    target = "api_token:%s:scope:%s" % (body.name, body.scope)
     with db() as conn:
-        principal = require(conn, request, "tokens.manage", "api_token.create", target)
+        principal = require(conn, request, "tokens.manage", "api_token.create", "api_token:new:scope:%s" % body.scope)
         raw = "labtok_" + secrets.token_hex(24)
         token_id = conn.execute(
             "INSERT INTO lab_api_tokens (name, token_hash, scope, created_by) "
             "VALUES (%s, %s, %s, %s) RETURNING token_id",
             (body.name, sha256_hex(raw), body.scope, principal["user_id"]),
         ).fetchone()["token_id"]
-        audit(conn, principal, "api_token.create", target, "allowed")
+        audit(conn, principal, "api_token.create", "api_token:%d:scope:%s" % (token_id, body.scope), "allowed")
     return {"token_id": token_id, "name": body.name, "scope": body.scope, "token": raw}
 
 

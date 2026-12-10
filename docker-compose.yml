@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      # DB のデータは名前付きボリュームに置く（docker compose down -v で確実に消え、次の起動で init.sql が流れ直す）
+      - db-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_cms"]
       interval: 2s
@@ -24,3 +26,6 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${LAB_PORT:-20420}:8000"
+
+volumes:
+  db-data:
