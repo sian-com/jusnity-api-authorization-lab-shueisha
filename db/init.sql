@@ -1,4 +1,4 @@
--- Jusnity API authorization lab (main: vulnerable)
+-- Jusnity API authorization lab (solution: hardened)
 -- すべて教材用の架空データです。実在の人物・組織・サービスとは関係ありません。
 
 CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
@@ -29,12 +29,12 @@ CREATE TABLE role_permissions (
 );
 
 -- 外部連携用の API トークン
--- 教材用の欠陥（層1）：トークンの値をそのまま保存している
+-- 層1の修正：値は保存せず SHA-256 の値だけを持つ。層2の修正：scope は read-only だけ
 CREATE TABLE lab_api_tokens (
     token_id    serial PRIMARY KEY,
     name        text NOT NULL,
-    token_value text NOT NULL UNIQUE,
-    scope       text NOT NULL,
+    token_hash  text NOT NULL UNIQUE CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+    scope       text NOT NULL CHECK (scope = 'read-only'),
     created_by  integer REFERENCES lab_users (user_id) ON DELETE SET NULL,
     created_at  timestamptz NOT NULL DEFAULT now(),
     revoked_at  timestamptz
@@ -62,7 +62,7 @@ CREATE TABLE lab_articles (
     summary    text NOT NULL
 );
 
--- 監査の記録（main ではアプリが何も書き込まない）
+-- 監査の記録（層4：アプリが許可と拒否の両方を書き込む）
 CREATE TABLE audit_events (
     event_id       bigserial PRIMARY KEY,
     occurred_at    timestamptz NOT NULL DEFAULT now(),
@@ -87,11 +87,10 @@ INSERT INTO lab_users (email, password_hash, display_name, role, created_via) VA
      '編集者（デモ）', 'editor', 'seed');
 
 -- 役割と権限
--- 教材用の欠陥（層3）：自己登録でだれでも作れる member に members.read（全員の登録情報の閲覧）が付いている
+-- 層3の修正：自己登録でだれでも作れる member には、自分の情報と記事の読み出しだけを付ける
 INSERT INTO role_permissions (role, permission) VALUES
     ('member', 'profile.read_own'),
     ('member', 'articles.read'),
-    ('member', 'members.read'),
     ('editor', 'profile.read_own'),
     ('editor', 'articles.read'),
     ('editor', 'members.read'),
@@ -101,9 +100,7 @@ INSERT INTO role_permissions (role, permission) VALUES
     ('admin',  'users.manage'),
     ('admin',  'tokens.manage');
 
--- 外部連携用のトークン（教材用の固定のデモ値。scope は full-access）
-INSERT INTO lab_api_tokens (name, token_value, scope, created_by) VALUES
-    ('integration-sync', 'labtok_2f9c4e7a1b6d8053c4e1a9f7b2d6c8e0a5f3b1d7e9c2a4f6', 'full-access', 1);
+-- 層1の修正：漏れた integration-sync のトークンは入れ直さない（必要なら管理者が新しく発行する）
 
 INSERT INTO creator_profiles (full_name, email, address, phone, birth_date, occupation, sns_handle, skin_type, media_label) VALUES
     ('山田 太郎', 'taro.yamada@example.com',   '東京都サンプル区1-1-1', '090-0000-0011', '1990-04-01', '会社員',   '@demo_taro',   '普通肌', 'demo-magazine-a'),

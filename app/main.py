@@ -1,4 +1,4 @@
-"""Demo creator CMS for the Jusnity API authorization lab (main: vulnerable).
+"""Demo creator CMS for the Jusnity API authorization lab (solution: hardened).
 
 All data is fictional. Run only on 127.0.0.1 and never expose it to the internet.
 """
@@ -14,7 +14,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 SERVICE_ID = "jusnity-creator-cms-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 SESSION_TTL_SECONDS = 8 * 3600
 PBKDF2_ITERATIONS = 120000
@@ -22,11 +22,11 @@ PBKDF2_ITERATIONS = 120000
 ALL_PERMISSIONS = frozenset(
     {"profile.read_own", "articles.read", "members.read", "users.manage", "tokens.manage"}
 )
-# 教材用の欠陥（層2）：full-access の API トークンは管理者と同じ権限（ユーザー管理を含む）を持つ
+# 層2の修正：API トークンは記事の読み出しだけ。ユーザー管理とトークン発行は管理者のセッションに限る
 TOKEN_SCOPES = {
-    "full-access": ALL_PERMISSIONS,
     "read-only": frozenset({"articles.read"}),
 }
+SESSION_ONLY_PERMISSIONS = frozenset({"users.manage", "tokens.manage", "members.read", "profile.read_own"})
 PROFILE_COLUMNS = (
     "profile_id, full_name, email, address, phone, birth_date, "
     "occupation, sns_handle, skin_type, media_label"
@@ -82,10 +82,10 @@ def resolve_principal(conn, request: Request):
     ).fetchone()
     if row:
         return {"kind": "session", "user_id": row["user_id"], "email": row["email"], "role": row["role"]}
-    # 教材用の欠陥（層1）：API トークンを平文のまま保存し、平文どうしで照合している
+    # 層1の修正：API トークンは SHA-256 の値だけを保存し、その値で照合する
     row = conn.execute(
-        "SELECT token_id, scope FROM lab_api_tokens WHERE token_value = %s AND revoked_at IS NULL",
-        (raw,),
+        "SELECT token_id, scope FROM lab_api_tokens WHERE token_hash = %s AND revoked_at IS NULL",
+        (sha256_hex(raw),),
     ).fetchone()
     if row:
         return {"kind": "api_token", "token_id": row["token_id"], "scope": row["scope"]}
@@ -98,14 +98,37 @@ def permissions_of(conn, principal) -> frozenset:
             "SELECT permission FROM role_permissions WHERE role = %s", (principal["role"],)
         ).fetchall()
         return frozenset(r["permission"] for r in rows)
-    return TOKEN_SCOPES.get(principal["scope"], frozenset())
+    # 層2の修正：トークンの scope が何であっても、セッション専用の権限は持たせない
+    return TOKEN_SCOPES.get(principal["scope"], frozenset()) - SESSION_ONLY_PERMISSIONS
 
 
-def require(conn, request: Request, permission: str):
+def audit(conn, principal, action, target, outcome, returned_count=None):
+    """層4：監査の記録。パスワード・トークン・登録情報の中身は入れない。"""
+    if principal is None:
+        kind, ref = "anonymous", None
+    elif principal["kind"] == "session":
+        kind, ref = "session", "user:%d" % principal["user_id"]
+    else:
+        kind, ref = "api_token", "token:%d" % principal["token_id"]
+    conn.execute(
+        "INSERT INTO audit_events (actor_kind, actor_ref, action, target, outcome, returned_count) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (kind, ref, action, target, outcome, returned_count),
+    )
+
+
+def require(conn, request: Request, permission: str, action=None, target=None):
+    """認証と権限の確認。action を渡したときは拒否も監査に記録してから返す。"""
     principal = resolve_principal(conn, request)
     if principal is None:
+        if action:
+            audit(conn, None, action, target, "denied_unauthenticated")
+            conn.commit()
         raise HTTPException(status_code=401, detail="authentication_required")
     if permission not in permissions_of(conn, principal):
+        if action:
+            audit(conn, principal, action, target, "denied_forbidden")
+            conn.commit()
         raise HTTPException(status_code=403, detail="forbidden")
     return principal
 
@@ -130,7 +153,8 @@ class AdminUserIn(BaseModel):
 
 class TokenIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    scope: str = Field(default="full-access", pattern=r"^(full-access|read-only)$")
+    # 層2の修正：full-access は発行できない
+    scope: str = Field(default="read-only", pattern=r"^read-only$")
 
 
 def insert_user(conn, email, password, display_name, role, created_via) -> int:
@@ -159,6 +183,7 @@ def register(body: RegisterIn):
             "INSERT INTO creator_profiles (owner_user_id, full_name, email) VALUES (%s, %s, %s)",
             (user_id, body.display_name, body.email),
         )
+        audit(conn, None, "user.register", "user:%s:role:member" % body.email, "allowed")
     return {"user_id": user_id, "email": body.email, "role": "member"}
 
 
@@ -200,21 +225,24 @@ def me(request: Request):
 @app.get("/api/members")
 def list_members(request: Request, limit: int = 100):
     with db() as conn:
-        require(conn, request, "members.read")
+        principal = require(conn, request, "members.read", "members.list", "members")
         rows = conn.execute(
             f"SELECT {PROFILE_COLUMNS} FROM creator_profiles ORDER BY profile_id LIMIT %s",
             (max(1, min(limit, 1000)),),
         ).fetchall()
+        audit(conn, principal, "members.list", "members", "allowed", len(rows))
     return {"count": len(rows), "items": rows}
 
 
 @app.get("/api/members/{profile_id}")
 def get_member(profile_id: int, request: Request):
     with db() as conn:
-        require(conn, request, "members.read")
+        target = "member:%d" % profile_id
+        principal = require(conn, request, "members.read", "members.read", target)
         row = conn.execute(
             f"SELECT {PROFILE_COLUMNS} FROM creator_profiles WHERE profile_id = %s", (profile_id,)
         ).fetchone()
+        audit(conn, principal, "members.read", target, "allowed" if row else "not_found", 1 if row else 0)
     if row is None:
         raise HTTPException(status_code=404, detail="not_found")
     return row
@@ -230,35 +258,29 @@ def list_articles(request: Request):
 
 @app.post("/api/admin/users", status_code=201)
 def admin_create_user(body: AdminUserIn, request: Request):
-    """管理者がアカウントを作る。教材用の欠陥（層2）：full-access の API トークンでも通る。"""
+    """管理者がアカウントを作る。層2の修正：管理者のセッションだけが通る。"""
+    target = "user:%s:role:%s" % (body.email, body.role)
     with db() as conn:
-        require(conn, request, "users.manage")
+        principal = require(conn, request, "users.manage", "user.create", target)
         user_id = insert_user(conn, body.email, body.password, body.display_name, body.role, "admin_api")
+        audit(conn, principal, "user.create", target, "allowed")
     return {"user_id": user_id, "email": body.email, "role": body.role}
 
 
 @app.post("/api/admin/api-tokens", status_code=201)
 def admin_create_token(body: TokenIn, request: Request):
     """外部連携用の API トークンを発行する。値は発行時の応答で1回だけ返す。"""
+    target = "api_token:%s:scope:%s" % (body.name, body.scope)
     with db() as conn:
-        principal = require(conn, request, "tokens.manage")
+        principal = require(conn, request, "tokens.manage", "api_token.create", target)
         raw = "labtok_" + secrets.token_hex(24)
         token_id = conn.execute(
-            "INSERT INTO lab_api_tokens (name, token_value, scope, created_by) "
+            "INSERT INTO lab_api_tokens (name, token_hash, scope, created_by) "
             "VALUES (%s, %s, %s, %s) RETURNING token_id",
-            (body.name, raw, body.scope, principal.get("user_id")),
+            (body.name, sha256_hex(raw), body.scope, principal["user_id"]),
         ).fetchone()["token_id"]
+        audit(conn, principal, "api_token.create", target, "allowed")
     return {"token_id": token_id, "name": body.name, "scope": body.scope, "token": raw}
 
 
-# 教材用の欠陥（層1）：開発用の診断エンドポイント。認証なしで設定と API トークンの値を返す
-if os.environ.get("LAB_DEBUG_ENDPOINTS") == "1":
-
-    @app.get("/api/_debug/config")
-    def debug_config():
-        with db() as conn:
-            tokens = conn.execute(
-                "SELECT name, scope, token_value FROM lab_api_tokens "
-                "WHERE revoked_at IS NULL ORDER BY token_id"
-            ).fetchall()
-        return {"service": SERVICE_ID, "debug": True, "database_url": DATABASE_URL, "api_tokens": tokens}
+# 層1の修正：開発用の診断エンドポイント（設定とトークンを返すもの）は置かない
