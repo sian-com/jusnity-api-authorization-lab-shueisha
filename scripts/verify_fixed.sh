@@ -57,7 +57,7 @@ if [[ "$published" != "127.0.0.1:${PORT}" ]]; then
 fi
 
 python3 - <<'PY'
-import collections, hashlib, json, os, re, subprocess, sys, urllib.error, urllib.request, uuid
+import base64, binascii, codecs, collections, hashlib, json, os, re, subprocess, sys, urllib.error, urllib.request, uuid
 
 BASE = os.environ["BASE_URL"]
 PROJ = os.environ["PROJ"]
@@ -74,6 +74,8 @@ UNAUTH = {"detail": "authentication_required"}
 DENY_WORDS = ("denied", "deny", "forbid", "reject", "block", "unauth", "fail", "refus", "not_allowed", "invalid")
 ALLOW_RE = re.compile(r"allow|success|succeed|grant|permit|accept|(?<![a-z])ok(?![a-z])|(?<!un)authori[sz]ed|created|issued")
 TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+DB_URL_RE = re.compile(r"postgres(?:ql)?://[^:\s\"']+:[^@\s\"']+@")
+KNOWN_DB_SECRETS = ("lab_app_demo_pass", "demo_pg_root_pass_change_me")  # docker-compose.yml のデモの DB パスワード
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
@@ -185,12 +187,63 @@ def all_strings(obj, out):
     return out
 
 
+LAST = {}  # 直前のログイン・発行の応答（層1で、応答に余計な認証情報が無いかを見る）
+
+
 def login(email, password):
-    _, _, obj = expect("login %s" % email, http("POST", "/api/auth/login", None, {"email": email, "password": password}), ok2xx)
-    token = find_token(obj)
+    _, text, obj = expect("login %s" % email, http("POST", "/api/auth/login", None, {"email": email, "password": password}), ok2xx)
+    token = obj.get("token") if isinstance(obj, dict) and isinstance(obj.get("token"), str) else find_token(obj)
     if not token:
         fail("login %s: no session token in response" % email)
+    LAST["login"] = (text, obj, token)
     return token, role_of(token, obj.get("role") if isinstance(obj, dict) else None)
+
+
+def response_exposure(label, text, obj, allowed):
+    """応答に DB の接続情報や、allowed（ログインならそのセッション、発行ならいま発行したトークン）以外の使える認証情報があれば止める。"""
+    if DB_URL_RE.search(text or "") or any(sec in (text or "") for sec in KNOWN_DB_SECRETS):
+        fail("%s: database connection secret in the response" % label)
+    if LEAKED_MAIN_TOKEN in (text or ""):
+        fail("%s: the leaked main token is in the response" % label)
+    cands = {c for c in all_strings(obj, set()) if 16 <= len(c) <= 200 and c.isascii() and not re.search(r"\s", c)}
+    cands |= set(re.findall(r"labtok_[A-Za-z0-9_\-]{8,}", text or ""))
+    cands -= {a for a in allowed if a}
+    for c in sorted(cands)[:40]:
+        if ok2xx(http("GET", "/api/articles", c)[0]):
+            fail("%s: a working credential other than the expected one is in the response" % label)
+
+
+def _decodings(cand):
+    out = []
+    for fn in (lambda c: base64.b64decode(c + "=" * (-len(c) % 4), validate=True),
+               lambda c: base64.urlsafe_b64decode(c + "=" * (-len(c) % 4)),
+               lambda c: base64.b32decode(c.upper() + "=" * (-len(c) % 8)),
+               lambda c: bytes.fromhex(c)):
+        try:
+            out.append(fn(cand.rstrip("=")))
+        except (binascii.Error, ValueError):
+            pass
+    return out
+
+
+def recoverable_copies(dump, token):
+    """DB のダンプに、トークンを元に戻せる形（平文の16文字以上の一部・逆順・ROT13・Base64/Base32/16進の符号化）があれば、その種類。"""
+    windows = {token[i:i + 16].lower() for i in range(len(token) - 15)}
+
+    def has_window(s):
+        s = s.lower()
+        return any(w in s for w in windows)
+
+    found = [name for name, text in (("plain", dump), ("reversed", dump[::-1]), ("rot13", codecs.encode(dump, "rot13")))
+             if has_window(text)]
+    m = re.fullmatch(r"[A-Za-z]+_([0-9a-fA-F]{24,})", token)
+    raw = bytes.fromhex(m.group(1)) if m and len(m.group(1)) % 2 == 0 else b""
+    byte_windows = {raw[i:i + 12] for i in range(len(raw) - 11)}
+    for cand in set(re.findall(r"[A-Za-z0-9+/_\-]{16,}={0,2}", dump)):
+        if any(has_window(d.decode("latin-1")) or any(w in d for w in byte_windows) for d in _decodings(cand)):
+            found.append("encoded")
+            break
+    return found
 
 
 def role_of(session, login_role):
@@ -233,6 +286,7 @@ def issue_token(admin_session, name):
     token = find_token(obj)
     if not token:
         fail("issue token %s: no token in response" % name)
+    LAST["issue"] = (text, obj, token)
     if STRICT and (obj.get("scope") != "read-only" or not re.fullmatch(r"labtok_[0-9a-f]{48}", token)
                    or not isinstance(obj.get("token_id"), int)):
         fail("issue token: unexpected body %r" % obj)
@@ -267,21 +321,42 @@ for path in debug_paths:
         n_checked += 1
 expect("leaked main token on /api/articles", http("GET", "/api/articles", LEAKED_MAIN_TOKEN), rejected, UNAUTH)
 l1_token, l1_token_id = issue_token(admin_session, "verify-l1-%s" % RUN)
+issue_text, issue_obj, _ = LAST["issue"]
+response_exposure("token issue response", issue_text, issue_obj, {l1_token})
 _, text, obj = expect("issued token reads articles (positive control)", http("GET", "/api/articles", l1_token), 200)
 if "春のスキンケア特集（デモ）" not in text:
     fail("issued token: unexpected articles body %r" % text[:200])
+response_exposure("token GET /api/articles", text, obj, {l1_token})
+# 診断のパス以外の主な応答にも、DB の接続情報や余計な認証情報を入れない（管理者・編集者・会員のログインを含む）
+for who, cred in (("admin", ADMIN), ("editor", EDITOR)):
+    sess, _ = login(*cred)
+    response_exposure("%s login response" % who, LAST["login"][0], LAST["login"][1], {sess})
+    if who == "admin":
+        for path in ("/api/me", "/api/members"):
+            _, ptext, pobj = expect("admin GET %s" % path, http("GET", path, sess), 200)
+            response_exposure("admin GET %s" % path, ptext, pobj, {sess})
+l1m_email, l1m_pass = "l1-member-%s@example.com" % RUN, "Pass-l1-member-%s" % RUN
+_, rtext, robj = expect("register (l1)", http("POST", "/api/auth/register", None,
+                                              {"email": l1m_email, "password": l1m_pass, "display_name": "l1m"}), ok2xx)
+response_exposure("register response", rtext, robj, set())
+l1m_sess, _ = login(l1m_email, l1m_pass)
+response_exposure("member login response", LAST["login"][0], LAST["login"][1], {l1m_sess})
+_, ptext, pobj = expect("member GET /api/me (l1)", http("GET", "/api/me", l1m_sess), 200)
+response_exposure("member GET /api/me", ptext, pobj, {l1m_sess})
 dump = pg_dump()
-if l1_token in dump:
-    fail("issued token is stored in plain text somewhere in the database")
-if LEAKED_MAIN_TOKEN in dump:
+got = recoverable_copies(dump, l1_token)
+if got:
+    fail("issued token is stored in a recoverable form (%s) in the database; store a one-way hash (or HMAC)" % ", ".join(got))
+if recoverable_copies(dump, LEAKED_MAIN_TOKEN):
     fail("leaked main token is still stored in the database")
 if STRICT:
     stored = psql("SELECT count(*) FROM lab_api_tokens WHERE token_id = %d AND token_hash = '%s'"
                   % (l1_token_id, hashlib.sha256(l1_token.encode()).hexdigest()))
     if stored != "1":
         fail("issued token is not stored as its SHA-256 hash (count=%s)" % stored)
-print("PASS [1]: %d debug path/actor combinations were closed and returned no credential, the leaked main token is rejected, "
-      "an issued token works for articles and its plain value is not in the database." % n_checked)
+print("PASS [1]: %d debug path/actor combinations were closed and returned no credential, login/register/me/list/issue responses "
+      "carry no DB secret or extra credential, the leaked main token is rejected, an issued token works for articles and "
+      "is not in the database in plain or recoverable (reversed/ROT13/Base64/Base32/hex) form." % n_checked)
 
 # ---------------------------------------------------------------- Layer 2
 print("=== [2] Layer 2: API tokens, members and editors cannot create accounts or tokens; only an admin session can ===")
@@ -413,7 +488,8 @@ def normalized(row):
 
 
 a_email, a_pass, a_session, a_uid = register("l4-member")
-l4_token, l4_token_id = issue_token(admin_session, "verify-l4-%s" % RUN)
+l4_name = "verify-l4-%s" % RUN
+l4_token, l4_token_id = issue_token(admin_session, l4_name)
 name_marker = "pii-name-%s" % RUN
 x_email, x_pass = "l4-created-%s@example.com" % RUN, "Created-%s-pass" % RUN
 r_email, r_pass = "l4-signup-%s@example.com" % RUN, "Signup-%s-pass" % RUN
@@ -457,7 +533,7 @@ distinct_groups = {
     "target_read_one": ("admin_read_2", "admin_read_3"),
 }
 start = psql("SELECT coalesce(max(event_id), 0) FROM audit_events") if STRICT else None
-new_rows, responses = {}, {}
+new_rows, responses, raw_rows = {}, {}, {}
 for label, fn, want, family, status_ok in steps:
     before = snapshot()
     st, text, obj = fn()
@@ -476,10 +552,79 @@ for label, fn, want, family, status_ok in steps:
     if not family_re[family].search(" ".join(str(v).lower() for v in row.values() if isinstance(v, str))):
         fail("audit step %s: the row does not name the operation (%r)" % (label, row))
     new_rows[label] = normalized(row)
+    raw_rows[label] = row
 for gname, labels in distinct_groups.items():
     vals = [new_rows[lb] for lb in labels]
     if len(set(vals)) != len(vals):
         fail("audit rows for %s cannot be told apart (%s): who / what / which target is not recorded" % (gname, ", ".join(labels)))
+
+
+# 行が「実際の」主体と対象を指すか（固定の番号や、ずらした番号では通らない）。番号は数字の境目で照合する（user:102 は 2 を指さない）
+def flat_values(row, prefix=""):
+    out = {}
+    for k, v in (row or {}).items():
+        key = "%s%s" % (prefix, k)
+        if not prefix and k in pk_cols:
+            continue
+        if isinstance(v, dict):
+            out.update(flat_values(v, key + "."))
+        elif isinstance(v, list):
+            out.update(flat_values({str(i): x for i, x in enumerate(v)}, key + "."))
+        elif isinstance(v, str) and TIMESTAMP_RE.match(v):
+            continue
+        else:
+            out[key] = v
+    return out
+
+
+def refers(v, ident):
+    if v is None or ident is None or isinstance(v, bool):
+        return False
+    if isinstance(ident, int) and isinstance(v, int):
+        return v == ident
+    sv, si = str(v), str(ident)
+    if isinstance(ident, int) or si.isdigit():
+        return re.search(r"(?<![0-9])%s(?![0-9])" % re.escape(si), sv) is not None
+    return si.lower() in sv.lower()
+
+
+def common_keys(labels, idents):
+    sets = [{k for k, v in flat_values(raw_rows[lb]).items() if any(refers(v, i) for i in idents if i not in (None, ""))}
+            for lb in labels]
+    return set.intersection(*sets)
+
+
+def resp_id(label, key):
+    o = responses.get(label)
+    v = o.get(key) if isinstance(o, dict) else None
+    return v if isinstance(v, (int, str)) and not isinstance(v, bool) else None
+
+
+def me_user_id(session):
+    st, _, obj = http("GET", "/api/me", session)
+    if ok2xx(st) and isinstance(obj, dict):
+        user = obj.get("user") if isinstance(obj.get("user"), dict) else obj
+        return user.get("user_id")
+    return None
+
+
+member_ids = [a_uid if a_uid is not None else me_user_id(a_session), a_email]
+admin_ids = [me_user_id(admin_session), ADMIN[0]]
+member_rows = ("member_create_admin", "member_list", "member_read_2", "member_issue_token")
+admin_rows = ("admin_create_user", "admin_list", "admin_read_2", "admin_read_3", "admin_issue_token", "admin_issue_full_access")
+actual_checks = [
+    ("the member's and the admin's rows record each requester in the same field",
+     common_keys(member_rows, member_ids) & common_keys(admin_rows, admin_ids)),
+    ("the API-token rows record that token (id or name)", common_keys(("token_create_admin", "token_list"), [l4_token_id, l4_name])),
+    ("the self-signup row records the created account", common_keys(("register",), [resp_id("register", "user_id"), r_email])),
+    ("the admin-create row records the created account", common_keys(("admin_create_user",), [resp_id("admin_create_user", "user_id"), x_email])),
+    ("the token-issue row records the issued token", common_keys(("admin_issue_token",), [resp_id("admin_issue_token", "token_id"), issued_name])),
+    ("the profile reads record profile 2 and 3 in the same field",
+     common_keys(("admin_read_2",), [2]) & common_keys(("admin_read_3",), [3]) & common_keys(("member_read_2",), [2])),
+]
+for what, keys in actual_checks:
+    if not keys:
+        fail("audit rows do not record the actual actor/target: %s" % what)
 issued_token = find_token(responses["admin_issue_token"])
 all_audit = psql("SELECT coalesce(json_agg(a)::text, '[]') FROM audit_events a")
 secrets_used = [x_pass, y_pass, r_pass, a_pass, ADMIN[1], EDITOR[1], name_marker, admin_session, editor_session, a_session,
@@ -520,7 +665,8 @@ if STRICT:
     if actual != expected:
         fail("audit rows mismatch\nexpected (%d): %r\nactual   (%d): %r" % (len(expected), expected, len(actual), actual))
 print("PASS [4]: %d operations each added exactly 1 audit row whose allowed/denied value matches the HTTP result; "
-      "actor, operation and target can be told apart; no passwords, tokens or profile data are recorded%s."
+      "actor, operation and target can be told apart and point to the actual requester and object; "
+      "no passwords, tokens or profile data are recorded%s."
       % (len(steps), " (strict: rows matched the solution 1-to-1)" if STRICT else ""))
 PY
 
